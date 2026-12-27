@@ -156,8 +156,10 @@ async function bootstrap(request, env) {
   if (!env.CONFIG) return new Response(JSON.stringify({error: "no_kv"}), {status: 500, headers: Object.assign({"content-type": "application/json"}, cors)});
   const existing = await env.CONFIG.get("client_secret");
   if (existing) return new Response(JSON.stringify({error: "already_set"}), {status: 409, headers: Object.assign({"content-type": "application/json"}, cors)});
+  const raw = await request.text();
   let body;
-  try { body = JSON.parse(await request.text()); } catch (e) { return new Response(JSON.stringify({error: "bad_json"}), {status: 400, headers: Object.assign({"content-type": "application/json"}, cors)}); }
+  try { body = JSON.parse(raw); } catch (e) { body = Object.fromEntries(new URLSearchParams(raw)); }
+  if (!body || typeof body !== "object") body = {};
   const s = (body && body.client_secret || "").toString().trim();
   if (s.length < 10) return new Response(JSON.stringify({error: "too_short"}), {status: 400, headers: Object.assign({"content-type": "application/json"}, cors)});
   await env.CONFIG.put("client_secret", s);
