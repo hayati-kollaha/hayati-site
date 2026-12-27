@@ -54,6 +54,10 @@ async function session(req, env, url) {
     const raw = await env.CONFIG.get("session:" + sid);
     if (raw) { try { return JSON.parse(raw); } catch (e) {} }
   }
+  if (!fromCookie && env.CONFIG) {
+    const cur = await env.CONFIG.get("current_session");
+    if (cur) { try { return JSON.parse(cur); } catch (e) {} }
+  }
   return fromCookie;
 }
 function setSessionCookie(data) {
@@ -164,6 +168,7 @@ async function callback(url, req, env) {
   if (env.CONFIG) {
     const sid = crypto.randomUUID();
     await env.CONFIG.put("session:" + sid, JSON.stringify(data), {expirationTtl: 60 * 60 * 24 * 30});
+    await env.CONFIG.put("current_session", JSON.stringify(data), {expirationTtl: 60 * 60 * 24 * 30});
     loc = "/publish?s=" + sid;
     headers.set("location", loc);
   }
