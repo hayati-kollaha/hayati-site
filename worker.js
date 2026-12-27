@@ -4,16 +4,29 @@
 const AUTH_URL = "https://www.tiktok.com/v2/auth/authorize/";
 const TOKEN_URL = "https://open.tiktokapis.com/v2/oauth/token/";
 const API = "https://open.tiktokapis.com/v2";
-const CLIENT_KEY = "awzz0wfvllj9m9pm";
+const PROD_CLIENT_KEY = "awzz0wfvllj9m9pm";
+const SANDBOX_CLIENT_KEY_FALLBACK = "sbaw2j5zvrelkpos46";
 const REDIRECT_URI = "https://hayati-publish-git.nassef2011.workers.dev/callback";
 
-async function clientSecret(env) {
-  if (env.TT_CLIENT_SECRET) return env.TT_CLIENT_SECRET;
-  if (env.CONFIG) {
-    const v = await env.CONFIG.get("client_secret");
-    if (v) return v;
+function normMode(v) {
+  return v === "sandbox" ? "sandbox" : "production";
+}
+
+async function creds(env, mode) {
+  const sb = normMode(mode) === "sandbox";
+  let key = null, secret = null;
+  if (sb) {
+    key = env.TT_SANDBOX_CLIENT_KEY || null;
+    if (!key && env.CONFIG) key = await env.CONFIG.get("sandbox_client_key");
+    if (!key) key = SANDBOX_CLIENT_KEY_FALLBACK;
+    secret = env.TT_SANDBOX_CLIENT_SECRET || null;
+    if (!secret && env.CONFIG) secret = await env.CONFIG.get("sandbox_client_secret");
+  } else {
+    key = PROD_CLIENT_KEY;
+    secret = env.TT_CLIENT_SECRET || null;
+    if (!secret && env.CONFIG) secret = await env.CONFIG.get("client_secret");
   }
-  return null;
+  return {client_key: key, client_secret: secret || null, mode: sb ? "sandbox" : "production"};
 }
 
 function b64e(s) {
@@ -84,37 +97,38 @@ function landing(env) {
 <p>This workspace lets the editors of the Hayati Kollaha Lillah channel prepare a vertical short video and publish it to the channel's own TikTok account, choosing the caption, privacy level and interaction settings for every post.</p>
 <a class="btn gold" href="/auth">Connect TikTok</a>
 <div class="note">You will be asked to authorise the app for your own account. Nothing is posted until you review the post on the next screen and press Publish.</div>
+<div class="note">Sandbox demo: <a href="/auth?env=sandbox">connect in sandbox mode</a> (only the target accounts added to the sandbox can authorise).</div>
 </div>`, env);
 }
 
-function authRedirect(url, env) {
+async function authRedirect(url, env) {
+  const mode = normMode(url.searchParams.get("env"));
+  const c = await creds(env, mode);
   const state = crypto.randomUUID();
   const u = new URL(AUTH_URL);
-  u.searchParams.set("client_key", CLIENT_KEY);
+  u.searchParams.set("client_key", c.client_key);
   u.searchParams.set("scope", "user.info.basic,video.publish");
   u.searchParams.set("response_type", "code");
   u.searchParams.set("redirect_uri", REDIRECT_URI);
   u.searchParams.set("state", state);
-  return new Response(null, {
-    status: 302,
-    headers: {
-      location: u.toString(),
-      "set-cookie": "tt_state=" + state + "; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=600",
-    },
-  });
+  const headers = new Headers({location: u.toString()});
+  headers.append("set-cookie", "tt_state=" + state + "; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=600");
+  headers.append("set-cookie", "tt_mode=" + c.mode + "; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=600");
+  return new Response(null, {status: 302, headers});
 }
 
-async function callback(url, env) {
+async function callback(url, req, env) {
   const code = url.searchParams.get("code");
   const err = url.searchParams.get("error");
   if (err) return page("Authorisation failed", `<div class="card"><h1>Authorisation was not completed</h1><p>${err}</p><a class="btn" href="/">Try again</a></div>`, env);
   if (!code) return page("Missing code", `<div class="card"><h1>No authorisation code returned</h1><a class="btn" href="/">Try again</a></div>`, env);
 
-  const secret = await clientSecret(env);
-  if (!secret) return page("Not configured", `<div class="card"><h1>App is not configured</h1><p>The client secret is missing.</p></div>`, env);
+  const mode = normMode(getCookie(req, "tt_mode") || url.searchParams.get("env"));
+  const c = await creds(env, mode);
+  if (!c.client_secret) return page("Not configured", `<div class="card"><h1>App is not configured</h1><p>The client secret is missing.</p></div>`, env);
   const body = new URLSearchParams({
-    client_key: CLIENT_KEY,
-    client_secret: secret,
+    client_key: c.client_key,
+    client_secret: c.client_secret,
     code: code,
     grant_type: "authorization_code",
     redirect_uri: REDIRECT_URI,
@@ -129,6 +143,7 @@ async function callback(url, env) {
     return page("Token exchange failed", `<div class="card"><h1>Could not connect</h1><p>TikTok returned: ${(j.error_description || j.error || "unknown error")}</p><a class="btn" href="/auth">Try again</a></div>`, env);
   }
   const data = {
+    mode: c.mode,
     access_token: j.access_token,
     refresh_token: j.refresh_token,
     open_id: j.open_id,
@@ -150,20 +165,38 @@ async function creatorInfo(req, env) {
 }
 
 
-async function bootstrap(request, env) {
+async function bootstrap(request, url, env) {
   const cors = {"access-control-allow-origin": "*", "access-control-allow-headers": "content-type", "access-control-allow-methods": "POST, OPTIONS"};
+  const hdr = (extra) => Object.assign({"content-type": "application/json"}, cors, extra || {});
   if (request.method === "OPTIONS") return new Response(null, {headers: cors});
-  if (!env.CONFIG) return new Response(JSON.stringify({error: "no_kv"}), {status: 500, headers: Object.assign({"content-type": "application/json"}, cors)});
-  const existing = await env.CONFIG.get("client_secret");
-  if (existing) return new Response(JSON.stringify({error: "already_set"}), {status: 409, headers: Object.assign({"content-type": "application/json"}, cors)});
+  if (!env.CONFIG) return new Response(JSON.stringify({error: "no_kv"}), {status: 500, headers: hdr()});
+  const slot = url.searchParams.get("slot") === "sandbox" ? "sandbox" : "production";
   const raw = await request.text();
   let body;
   try { body = JSON.parse(raw); } catch (e) { body = Object.fromEntries(new URLSearchParams(raw)); }
   if (!body || typeof body !== "object") body = {};
-  const s = (body && body.client_secret || "").toString().trim();
-  if (s.length < 10) return new Response(JSON.stringify({error: "too_short"}), {status: 400, headers: Object.assign({"content-type": "application/json"}, cors)});
-  await env.CONFIG.put("client_secret", s);
-  return new Response(JSON.stringify({ok: true}), {status: 200, headers: Object.assign({"content-type": "application/json"}, cors)});
+  const s = (body.client_secret || "").toString().trim();
+  const k = (body.client_key || "").toString().trim();
+  if (slot === "production") {
+    const existing = await env.CONFIG.get("client_secret");
+    if (existing) return new Response(JSON.stringify({error: "already_set"}), {status: 409, headers: hdr()});
+    if (s.length < 10) return new Response(JSON.stringify({error: "too_short"}), {status: 400, headers: hdr()});
+    await env.CONFIG.put("client_secret", s);
+    return new Response(JSON.stringify({ok: true, slot: "production"}), {status: 200, headers: hdr()});
+  }
+  if (s.length < 10) return new Response(JSON.stringify({error: "too_short"}), {status: 400, headers: hdr()});
+  await env.CONFIG.put("sandbox_client_secret", s);
+  if (k.length >= 10) await env.CONFIG.put("sandbox_client_key", k);
+  return new Response(JSON.stringify({ok: true, slot: "sandbox", key_set: k.length >= 10}), {status: 200, headers: hdr()});
+}
+
+async function configState(env) {
+  const kv = async (k) => (env.CONFIG ? !!(await env.CONFIG.get(k)) : false);
+  return json({
+    production: {client_key: true, client_secret: !!(env.TT_CLIENT_SECRET || await kv("client_secret"))},
+    sandbox: {client_key: true, client_secret: !!(env.TT_SANDBOX_CLIENT_SECRET || await kv("sandbox_client_secret"))},
+    sandbox_client_key_stored: await kv("sandbox_client_key"),
+  });
 }
 
 function json(obj, status = 200) {
@@ -205,6 +238,8 @@ async function publishPage(req, env) {
 <label class="chk"><input type="checkbox" id="consent"> By posting, you agree to TikTok's Music Usage Confirmation.</label>
 
 <button class="btn gold" id="send" disabled>Publish to TikTok</button>
+<button class="btn" id="send_inbox" disabled>Send to TikTok inbox as a draft</button>
+<div class="note">Sending to the inbox puts the video in the account's TikTok inbox as a draft; the editor finishes the post inside the TikTok app.</div>
 <div class="err" id="msg"></div>
 <div class="note" id="progress"></div>
 </div>
@@ -251,9 +286,12 @@ async function publishPage(req, env) {
     document.getElementById('commercial_opts').style.display=this.checked?'block':'none';
   });
 
+  var sendInbox=document.getElementById('send_inbox');
   function refresh(){
-    var ok=privacyEl.value && document.getElementById('video').files.length && document.getElementById('consent').checked;
+    var hasVideo=document.getElementById('video').files.length>0;
+    var ok=privacyEl.value && hasVideo && document.getElementById('consent').checked;
     send.disabled=!ok;
+    if(sendInbox) sendInbox.disabled=!hasVideo;
   }
   ['change','input'].forEach(function(ev){
     document.addEventListener(ev,refresh);
@@ -294,6 +332,26 @@ async function publishPage(req, env) {
       },3000);
     }).catch(function(e){
       progress.textContent=''; msg.textContent='Network error: '+e.message; send.disabled=false;
+    });
+  });
+
+  if(sendInbox) sendInbox.addEventListener('click',function(){
+    var file=document.getElementById('video').files[0];
+    if(!file){ msg.textContent='Choose a video first.'; return; }
+    var f=new FormData();
+    f.append('video',file);
+    sendInbox.disabled=true; send.disabled=true; msg.textContent='';
+    progress.textContent='Sending to the TikTok inbox\u2026';
+    fetch('/api/inbox',{method:'POST',body:f}).then(function(r){return r.json();}).then(function(j){
+      if(!j.publish_id){
+        progress.textContent='';
+        msg.textContent='Inbox upload failed: '+((j.error&&j.error.message)||j.error||'unknown');
+        sendInbox.disabled=false; refresh(); return;
+      }
+      progress.textContent='Sent to the TikTok inbox (publish id '+j.publish_id+'). Open the TikTok app on the account to finish the post from Drafts.';
+      sendInbox.disabled=false; refresh();
+    }).catch(function(e){
+      progress.textContent=''; msg.textContent='Network error: '+e.message; sendInbox.disabled=false; refresh();
     });
   });
 })();
@@ -347,6 +405,35 @@ async function postVideo(req, env) {
   return json({publish_id: j.data.publish_id, upload_status: up.status});
 }
 
+async function inboxUpload(req, env) {
+  const s = session(req);
+  if (!s) return json({error: "not_connected"}, 401);
+  const form = await req.formData();
+  const file = form.get("video");
+  if (!file || typeof file === "string") return json({error: "no_video"}, 400);
+  const size = file.size;
+  const initBody = {
+    source_info: {source: "FILE_UPLOAD", video_size: size, chunk_size: size, total_chunk_count: 1},
+  };
+  const r = await fetch(API + "/post/publish/inbox/video/init/", {
+    method: "POST",
+    headers: {authorization: "Bearer " + s.access_token, "content-type": "application/json; charset=UTF-8"},
+    body: JSON.stringify(initBody),
+  });
+  const j = await r.json();
+  if (!j.data || !j.data.upload_url) return json(j, r.status);
+  const up = await fetch(j.data.upload_url, {
+    method: "PUT",
+    headers: {
+      "content-type": "video/mp4",
+      "content-length": String(size),
+      "content-range": "bytes 0-" + (size - 1) + "/" + size,
+    },
+    body: file.stream(),
+  });
+  return json({publish_id: j.data.publish_id, upload_status: up.status, mode: s.mode || "production", target: "inbox_draft"});
+}
+
 async function status(url, req, env) {
   const s = session(req);
   if (!s) return json({error: "not_connected"}, 401);
@@ -367,12 +454,14 @@ export default {
     try {
       if (p === "/") return landing(env);
       if (p === "/auth") return authRedirect(url, env);
-      if (p === "/callback") return callback(url, env);
+      if (p === "/callback") return callback(url, request, env);
       if (p === "/publish") return publishPage(request, env);
       if (p === "/api/creator") return creatorInfo(request, env);
       if (p === "/api/post" && request.method === "POST") return postVideo(request, env);
+      if (p === "/api/inbox" && request.method === "POST") return inboxUpload(request, env);
       if (p === "/api/status") return status(url, request, env);
-      if (p === "/api/bootstrap") return bootstrap(request, env);
+      if (p === "/api/bootstrap") return bootstrap(request, url, env);
+      if (p === "/api/config") return configState(env);
       return new Response("Not found", {status: 404});
     } catch (e) {
       return new Response("Error: " + e.message, {status: 500});
