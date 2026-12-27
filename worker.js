@@ -4,6 +4,17 @@
 const AUTH_URL = "https://www.tiktok.com/v2/auth/authorize/";
 const TOKEN_URL = "https://open.tiktokapis.com/v2/oauth/token/";
 const API = "https://open.tiktokapis.com/v2";
+const CLIENT_KEY = "awzz0wfvllj9m9pm";
+const REDIRECT_URI = "https://hayati-publish-git.nassef2011.workers.dev/callback";
+
+async function clientSecret(env) {
+  if (env.TT_CLIENT_SECRET) return env.TT_CLIENT_SECRET;
+  if (env.CONFIG) {
+    const v = await env.CONFIG.get("client_secret");
+    if (v) return v;
+  }
+  return null;
+}
 
 function b64e(s) {
   return btoa(unescape(encodeURIComponent(s))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
@@ -79,10 +90,10 @@ function landing(env) {
 function authRedirect(url, env) {
   const state = crypto.randomUUID();
   const u = new URL(AUTH_URL);
-  u.searchParams.set("client_key", env.TT_CLIENT_KEY);
+  u.searchParams.set("client_key", CLIENT_KEY);
   u.searchParams.set("scope", "user.info.basic,video.publish");
   u.searchParams.set("response_type", "code");
-  u.searchParams.set("redirect_uri", env.TT_REDIRECT_URI);
+  u.searchParams.set("redirect_uri", REDIRECT_URI);
   u.searchParams.set("state", state);
   return new Response(null, {
     status: 302,
@@ -99,12 +110,14 @@ async function callback(url, env) {
   if (err) return page("Authorisation failed", `<div class="card"><h1>Authorisation was not completed</h1><p>${err}</p><a class="btn" href="/">Try again</a></div>`, env);
   if (!code) return page("Missing code", `<div class="card"><h1>No authorisation code returned</h1><a class="btn" href="/">Try again</a></div>`, env);
 
+  const secret = await clientSecret(env);
+  if (!secret) return page("Not configured", `<div class="card"><h1>App is not configured</h1><p>The client secret is missing.</p></div>`, env);
   const body = new URLSearchParams({
-    client_key: env.TT_CLIENT_KEY,
-    client_secret: env.TT_CLIENT_SECRET,
+    client_key: CLIENT_KEY,
+    client_secret: secret,
     code: code,
     grant_type: "authorization_code",
-    redirect_uri: env.TT_REDIRECT_URI,
+    redirect_uri: REDIRECT_URI,
   });
   const r = await fetch(TOKEN_URL, {
     method: "POST",
@@ -134,6 +147,21 @@ async function creatorInfo(req, env) {
   });
   const j = await r.json();
   return json(j, r.status);
+}
+
+
+async function bootstrap(request, env) {
+  const cors = {"access-control-allow-origin": "*", "access-control-allow-headers": "content-type", "access-control-allow-methods": "POST, OPTIONS"};
+  if (request.method === "OPTIONS") return new Response(null, {headers: cors});
+  if (!env.CONFIG) return new Response(JSON.stringify({error: "no_kv"}), {status: 500, headers: Object.assign({"content-type": "application/json"}, cors)});
+  const existing = await env.CONFIG.get("client_secret");
+  if (existing) return new Response(JSON.stringify({error: "already_set"}), {status: 409, headers: Object.assign({"content-type": "application/json"}, cors)});
+  let body;
+  try { body = JSON.parse(await request.text()); } catch (e) { return new Response(JSON.stringify({error: "bad_json"}), {status: 400, headers: Object.assign({"content-type": "application/json"}, cors)}); }
+  const s = (body && body.client_secret || "").toString().trim();
+  if (s.length < 10) return new Response(JSON.stringify({error: "too_short"}), {status: 400, headers: Object.assign({"content-type": "application/json"}, cors)});
+  await env.CONFIG.put("client_secret", s);
+  return new Response(JSON.stringify({ok: true}), {status: 200, headers: Object.assign({"content-type": "application/json"}, cors)});
 }
 
 function json(obj, status = 200) {
@@ -342,6 +370,7 @@ export default {
       if (p === "/api/creator") return creatorInfo(request, env);
       if (p === "/api/post" && request.method === "POST") return postVideo(request, env);
       if (p === "/api/status") return status(url, request, env);
+      if (p === "/api/bootstrap") return bootstrap(request, env);
       return new Response("Not found", {status: 404});
     } catch (e) {
       return new Response("Error: " + e.message, {status: 500});
