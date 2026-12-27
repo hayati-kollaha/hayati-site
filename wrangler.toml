@@ -1,4 +1,8 @@
-name = "hayati-publish"
+name = "hayati-publish-git"
 main = "worker.js"
 compatibility_date = "2026-12-01"
 workers_dev = true
+
+[[kv_namespaces]]
+binding = "CONFIG"
+id = "0200043894b44c83bd2f6b8ffdebaa39"
