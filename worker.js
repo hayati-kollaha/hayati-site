@@ -120,7 +120,7 @@ async function authRedirect(url, env) {
   const state = crypto.randomUUID();
   const u = new URL(AUTH_URL);
   u.searchParams.set("client_key", c.client_key);
-  u.searchParams.set("scope", "user.info.basic,video.publish");
+  u.searchParams.set("scope", "user.info.basic,video.upload,video.publish");
   u.searchParams.set("response_type", "code");
   u.searchParams.set("redirect_uri", REDIRECT_URI);
   u.searchParams.set("state", state);
@@ -459,6 +459,36 @@ async function inboxUpload(req, env, url) {
   return json({publish_id: j.data.publish_id, upload_status: up.status, mode: s.mode || "production", target: "inbox_draft"});
 }
 
+async function inboxFromUrl(req, env, url) {
+  const s = await session(req, env, url);
+  if (!s) return json({error: "not_connected"}, 401);
+  const src = url.searchParams.get("url");
+  if (!src || !/^https:\/\//.test(src)) return json({error: "bad_url"}, 400);
+  const vr = await fetch(src);
+  if (!vr.ok) return json({error: "fetch_failed", status: vr.status}, 400);
+  const buf = await vr.arrayBuffer();
+  const size = buf.byteLength;
+  if (!size) return json({error: "empty"}, 400);
+  const initBody = {source_info: {source: "FILE_UPLOAD", video_size: size, chunk_size: size, total_chunk_count: 1}};
+  const r = await fetch(API + "/post/publish/inbox/video/init/", {
+    method: "POST",
+    headers: {authorization: "Bearer " + s.access_token, "content-type": "application/json; charset=UTF-8"},
+    body: JSON.stringify(initBody),
+  });
+  const j = await r.json();
+  if (!j.data || !j.data.upload_url) return json({stage: "init", tiktok: j}, r.status);
+  const up = await fetch(j.data.upload_url, {
+    method: "PUT",
+    headers: {
+      "content-type": "video/mp4",
+      "content-length": String(size),
+      "content-range": "bytes 0-" + (size - 1) + "/" + size,
+    },
+    body: buf,
+  });
+  return json({ok: true, publish_id: j.data.publish_id, bytes: size, upload_status: up.status, mode: s.mode || "production"});
+}
+
 async function status(url, req, env) {
   const s = await session(req, env, url);
   if (!s) return json({error: "not_connected"}, 401);
@@ -484,6 +514,7 @@ export default {
       if (p === "/api/creator") return creatorInfo(request, env, url);
       if (p === "/api/post" && request.method === "POST") return postVideo(request, env, url);
       if (p === "/api/inbox" && request.method === "POST") return inboxUpload(request, env, url);
+      if (p === "/api/inbox-url") return inboxFromUrl(request, env, url);
       if (p === "/api/status") return status(url, request, env);
       if (p === "/api/bootstrap") return bootstrap(request, url, env);
       if (p === "/api/config") return configState(env);
