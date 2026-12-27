@@ -42,10 +42,19 @@ function getCookie(req, name) {
   const m = c.match(new RegExp("(?:^|; )" + name + "=([^;]*)"));
   return m ? m[1] : null;
 }
-function session(req) {
+function sessionFromCookie(req) {
   const raw = getCookie(req, "tt_session");
   if (!raw) return null;
   try { return JSON.parse(b64d(raw)); } catch (e) { return null; }
+}
+async function session(req, env, url) {
+  const fromCookie = sessionFromCookie(req);
+  const sid = url && url.searchParams.get("s");
+  if (sid && env.CONFIG) {
+    const raw = await env.CONFIG.get("session:" + sid);
+    if (raw) { try { return JSON.parse(raw); } catch (e) {} }
+  }
+  return fromCookie;
 }
 function setSessionCookie(data) {
   const v = b64e(JSON.stringify(data));
@@ -149,11 +158,20 @@ async function callback(url, req, env) {
     open_id: j.open_id,
     expires_at: Date.now() + (j.expires_in || 86400) * 1000,
   };
-  return new Response(null, {status: 302, headers: {location: "/publish", "set-cookie": setSessionCookie(data)}});
+  let loc = "/publish";
+  const headers = new Headers({location: loc});
+  headers.append("set-cookie", setSessionCookie(data));
+  if (env.CONFIG) {
+    const sid = crypto.randomUUID();
+    await env.CONFIG.put("session:" + sid, JSON.stringify(data), {expirationTtl: 60 * 60 * 24 * 30});
+    loc = "/publish?s=" + sid;
+    headers.set("location", loc);
+  }
+  return new Response(null, {status: 302, headers});
 }
 
-async function creatorInfo(req, env) {
-  const s = session(req);
+async function creatorInfo(req, env, url) {
+  const s = await session(req, env, url);
   if (!s) return json({error: "not_connected"}, 401);
   const r = await fetch(API + "/post/publish/creator_info/query/", {
     method: "POST",
@@ -203,8 +221,8 @@ function json(obj, status = 200) {
   return new Response(JSON.stringify(obj), {status, headers: {"content-type": "application/json; charset=utf-8"}});
 }
 
-async function publishPage(req, env) {
-  const s = session(req);
+async function publishPage(req, env, url) {
+  const s = await session(req, env, url);
   if (!s) {
     return new Response(null, {status: 302, headers: {location: "/auth"}});
   }
@@ -245,6 +263,8 @@ async function publishPage(req, env) {
 </div>
 <script>
 (function(){
+  var SID=new URLSearchParams(location.search).get('s')||'';
+  var Q=SID?('?s='+encodeURIComponent(SID)):'';
   var creatorEl=document.getElementById('creator');
   var privacyEl=document.getElementById('privacy');
   var send=document.getElementById('send');
@@ -267,7 +287,7 @@ async function publishPage(req, env) {
     el.disabled=!!disabled;
     if(disabled){ el.checked=false; el.parentElement.style.opacity=.5; }
   }
-  fetch('/api/creator').then(function(r){return r.json();}).then(function(j){
+  fetch('/api/creator'+Q).then(function(r){return r.json();}).then(function(j){
     var d=(j.data||{});
     if(!d.creator_username){
       creatorEl.innerHTML='<span class="pill">not connected</span> <a href="/auth">Connect TikTok</a>';
@@ -313,7 +333,7 @@ async function publishPage(req, env) {
     f.append('brand_content',document.getElementById('brand_content').checked?'1':'0');
     send.disabled=true; msg.textContent='';
     progress.textContent='Uploading to TikTok… this can take a minute.';
-    fetch('/api/post',{method:'POST',body:f}).then(function(r){return r.json();}).then(function(j){
+    fetch('/api/post'+Q,{method:'POST',body:f}).then(function(r){return r.json();}).then(function(j){
       if(!j.publish_id){
         progress.textContent='';
         msg.textContent='Upload failed: '+((j.error&&j.error.message)||j.error||'unknown');
@@ -324,7 +344,7 @@ async function publishPage(req, env) {
       var tries=0;
       var t=setInterval(function(){
         tries++;
-        fetch('/api/status?id='+encodeURIComponent(j.publish_id)).then(function(r){return r.json();}).then(function(s){
+        fetch('/api/status?id='+encodeURIComponent(j.publish_id)+(SID?'&s='+encodeURIComponent(SID):'')).then(function(r){return r.json();}).then(function(s){
           var st=s.data&&s.data.status;
           progress.textContent='Status: '+(st||'processing')+(s.data&&s.data.fail_reason?(' — '+s.data.fail_reason):'');
           if(st==='PUBLISH_COMPLETE'||st==='FAILED'||tries>20){ clearInterval(t); send.disabled=false; }
@@ -342,7 +362,7 @@ async function publishPage(req, env) {
     f.append('video',file);
     sendInbox.disabled=true; send.disabled=true; msg.textContent='';
     progress.textContent='Sending to the TikTok inbox\u2026';
-    fetch('/api/inbox',{method:'POST',body:f}).then(function(r){return r.json();}).then(function(j){
+    fetch('/api/inbox'+Q,{method:'POST',body:f}).then(function(r){return r.json();}).then(function(j){
       if(!j.publish_id){
         progress.textContent='';
         msg.textContent='Inbox upload failed: '+((j.error&&j.error.message)||j.error||'unknown');
@@ -359,8 +379,8 @@ async function publishPage(req, env) {
 `, env) ;
 }
 
-async function postVideo(req, env) {
-  const s = session(req);
+async function postVideo(req, env, url) {
+  const s = await session(req, env, url);
   if (!s) return json({error: "not_connected"}, 401);
   const form = await req.formData();
   const file = form.get("video");
@@ -405,8 +425,8 @@ async function postVideo(req, env) {
   return json({publish_id: j.data.publish_id, upload_status: up.status});
 }
 
-async function inboxUpload(req, env) {
-  const s = session(req);
+async function inboxUpload(req, env, url) {
+  const s = await session(req, env, url);
   if (!s) return json({error: "not_connected"}, 401);
   const form = await req.formData();
   const file = form.get("video");
@@ -435,7 +455,7 @@ async function inboxUpload(req, env) {
 }
 
 async function status(url, req, env) {
-  const s = session(req);
+  const s = await session(req, env, url);
   if (!s) return json({error: "not_connected"}, 401);
   const id = url.searchParams.get("id");
   const r = await fetch(API + "/post/publish/status/fetch/", {
@@ -455,10 +475,10 @@ export default {
       if (p === "/") return landing(env);
       if (p === "/auth") return authRedirect(url, env);
       if (p === "/callback") return callback(url, request, env);
-      if (p === "/publish") return publishPage(request, env);
-      if (p === "/api/creator") return creatorInfo(request, env);
-      if (p === "/api/post" && request.method === "POST") return postVideo(request, env);
-      if (p === "/api/inbox" && request.method === "POST") return inboxUpload(request, env);
+      if (p === "/publish") return publishPage(request, env, url);
+      if (p === "/api/creator") return creatorInfo(request, env, url);
+      if (p === "/api/post" && request.method === "POST") return postVideo(request, env, url);
+      if (p === "/api/inbox" && request.method === "POST") return inboxUpload(request, env, url);
       if (p === "/api/status") return status(url, request, env);
       if (p === "/api/bootstrap") return bootstrap(request, url, env);
       if (p === "/api/config") return configState(env);
